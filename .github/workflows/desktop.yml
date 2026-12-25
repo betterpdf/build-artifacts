@@ -1,0 +1,229 @@
+name: desktop
+run-name: build-${{ github.run_number }}
+
+on:
+  schedule:
+    - cron: "17 */2 * * *"
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Source branch to build
+        type: string
+        default: main
+      targets:
+        description: Build targets (all or comma-separated full,edition-NN)
+        type: string
+        default: all
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-build
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.decide.outputs.changed }}
+      sha: ${{ steps.source.outputs.sha }}
+      branch: ${{ steps.source.outputs.branch }}
+      targets: ${{ steps.source.outputs.targets }}
+    steps:
+      - name: Restore last built source revision
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .build-state
+          key: source-state-none
+          restore-keys: |
+            source-state-
+
+      - name: Resolve private source revision
+        id: source
+        shell: bash
+        env:
+          SOURCE_READ_TOKEN: ${{ secrets.SOURCE_READ_TOKEN }}
+          INPUT_REF: ${{ inputs.ref }}
+          INPUT_TARGETS: ${{ inputs.targets }}
+        run: |
+          set -euo pipefail
+          branch="${INPUT_REF:-main}"
+          if [[ ! "$branch" =~ ^[A-Za-z0-9._/-]+$ ]] || [[ "$branch" == *".."* ]]; then
+            echo "Invalid branch ref" >&2
+            exit 1
+          fi
+          targets="${INPUT_TARGETS:-all}"
+          if [[ ! "$targets" =~ ^(all|(full|edition-[0-9]{2})(,(full|edition-[0-9]{2}))*)$ ]]; then
+            echo "Invalid targets" >&2
+            exit 1
+          fi
+          sha="$(git ls-remote "https://x-access-token:${SOURCE_READ_TOKEN}@github.com/betterpdf/pdf-workplace.git" "refs/heads/${branch}" | cut -f1)"
+          if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Could not resolve the private source revision" >&2
+            exit 1
+          fi
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "targets=$targets" >> "$GITHUB_OUTPUT"
+
+      - name: Decide whether to build
+        id: decide
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+        run: |
+          set -euo pipefail
+          previous=""
+          if [[ -f .build-state/source-sha ]]; then
+            previous="$(tr -d '\r\n' < .build-state/source-sha)"
+          fi
+          changed=false
+          if [[ "$EVENT_NAME" == "workflow_dispatch" || "$previous" != "$SOURCE_SHA" ]]; then
+            changed=true
+          fi
+          echo "changed=$changed" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: resolve
+    if: needs.resolve.outputs.changed == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 240
+    steps:
+      - name: Check out public build definitions
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out private source at the selected revision
+        shell: bash
+        env:
+          SOURCE_READ_TOKEN: ${{ secrets.SOURCE_READ_TOKEN }}
+          SOURCE_SHA: ${{ needs.resolve.outputs.sha }}
+        run: |
+          set -euo pipefail
+          git init -q source
+          git -C source remote add origin https://github.com/betterpdf/pdf-workplace.git
+          auth="$(printf 'x-access-token:%s' "$SOURCE_READ_TOKEN" | base64 -w0)"
+          git -C source -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" \
+            fetch --quiet --depth=1 --no-tags origin "$SOURCE_SHA"
+          git -C source -c advice.detachedHead=false checkout --quiet --force FETCH_HEAD
+
+      - name: Cache desktop Python environment
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: source/.venv-desktop
+          key: desktop-venv-v1-${{ runner.os }}-${{ hashFiles('source/uv.lock', 'source/pyproject.toml') }}
+
+      - name: Cache model weights
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.paddlex/official_models
+          key: paddlex-models-v1-${{ runner.os }}-${{ hashFiles('source/algorithms/common/models.py', 'source/scripts/export_models.py') }}
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.8.22"
+          enable-cache: true
+          cache-dependency-glob: source/uv.lock
+
+      - name: Build desktop application
+        working-directory: source
+        shell: pwsh
+        env:
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
+          BUILD_TARGETS: ${{ needs.resolve.outputs.targets }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & .\scripts\build_windows.ps1 `
+            -AnonymousEditions `
+            -EditionManifest (Join-Path $env:RUNNER_TEMP 'edition-manifest.json') `
+            -Targets $env:BUILD_TARGETS
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package ZIP archives
+        id: package
+        shell: pwsh
+        env:
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
+          SOURCE_SHA: ${{ needs.resolve.outputs.sha }}
+          BUILD_TARGETS: ${{ needs.resolve.outputs.targets }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $buildId = 'build-{0:D6}' -f [int]$env:GITHUB_RUN_NUMBER
+          & .\source\.venv-desktop\Scripts\python.exe .\source\scripts\package_desktop.py `
+            --build-id $buildId `
+            --mapping-manifest (Join-Path $env:RUNNER_TEMP 'edition-manifest.json') `
+            --dist-dir .\source\dist `
+            --output-dir .\artifacts `
+            --targets $env:BUILD_TARGETS
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "build_id=$buildId" >> $env:GITHUB_OUTPUT
+
+      - name: Clear remote output directory via OpenList
+        if: needs.resolve.outputs.targets == 'all'
+        shell: pwsh
+        env:
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
+          PYTHONUNBUFFERED: "1"
+          OPENLIST_BASE: ${{ secrets.OPENLIST_BASE }}
+          OPENLIST_USERNAME: ${{ secrets.OPENLIST_USERNAME }}
+          OPENLIST_PASSWORD: ${{ secrets.OPENLIST_PASSWORD }}
+          OPENLIST_DIR_PASSWORD: ${{ secrets.OPENLIST_DIR_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & .\source\.venv-desktop\Scripts\python.exe .\source\scripts\clear_openlist_folder.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload selected packages to OpenList
+        shell: pwsh
+        env:
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
+          PYTHONUNBUFFERED: "1"
+          BUILD_ID: ${{ steps.package.outputs.build_id }}
+          BUILD_TARGETS: ${{ needs.resolve.outputs.targets }}
+          EDITION_MANIFEST: ${{ runner.temp }}\edition-manifest.json
+          OPENLIST_BASE: ${{ secrets.OPENLIST_BASE }}
+          OPENLIST_USERNAME: ${{ secrets.OPENLIST_USERNAME }}
+          OPENLIST_PASSWORD: ${{ secrets.OPENLIST_PASSWORD }}
+          OPENLIST_DIR_PASSWORD: ${{ secrets.OPENLIST_DIR_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $uploadArgs = @(
+            '--build-id', $env:BUILD_ID,
+            '--artifacts-dir', '.\artifacts',
+            '--limit', '15',
+            '--targets', $env:BUILD_TARGETS,
+            '--include-manifest'
+          )
+          if ($env:BUILD_TARGETS -ne 'all') {
+            $uploadArgs += '--overwrite'
+          }
+          & .\source\.venv-desktop\Scripts\python.exe .\source\scripts\upload_first_packages.py @uploadArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  remember:
+    needs: [resolve, build]
+    if: needs.build.result == 'success' && needs.resolve.outputs.branch == 'main' && needs.resolve.outputs.targets == 'all'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write source revision marker
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.resolve.outputs.sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p .build-state
+          printf '%s\n' "$SOURCE_SHA" > .build-state/source-sha
+
+      - name: Remember the successfully built source revision
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .build-state
+          key: source-state-${{ needs.resolve.outputs.sha }}-${{ github.run_number }}
