@@ -116,11 +116,14 @@ jobs:
           path: source/.venv-desktop
           key: desktop-venv-v1-${{ runner.os }}-${{ hashFiles('source/uv.lock', 'source/pyproject.toml') }}
 
-      - name: Cache model weights
+      - name: Cache model weights and fonts
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.paddlex/official_models
-          key: paddlex-models-v1-${{ runner.os }}-${{ hashFiles('source/algorithms/common/models.py', 'source/scripts/export_models.py') }}
+          path: |
+            ~/.paddlex/official_models
+            ~/.paddlex/fonts
+            ~/.cache/betterpdf/models
+          key: betterpdf-models-v3-${{ runner.os }}-${{ hashFiles('source/algorithms/common/models.py', 'source/scripts/export_models.py') }}
 
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
