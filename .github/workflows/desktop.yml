@@ -85,11 +85,51 @@ jobs:
           fi
           echo "changed=$changed" >> "$GITHUB_OUTPUT"
 
-  build:
+  deploy_start:
     needs: resolve
+    if: needs.resolve.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      deployment_id: ${{ steps.create.outputs.deployment_id }}
+    steps:
+      - name: Create deployment and mark in progress
+        id: create
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.DEPLOYMENT_TOKEN || secrets.SOURCE_READ_TOKEN }}
+          SOURCE_SHA: ${{ needs.resolve.outputs.sha }}
+          TARGETS: ${{ needs.resolve.outputs.targets }}
+          RUN_NUMBER: ${{ github.run_number }}
+          RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          build_id="$(printf 'build-%06d' "$RUN_NUMBER")"
+          payload="$(jq -n \
+            --arg ref "$SOURCE_SHA" \
+            --arg desc "Desktop build $build_id ($TARGETS)" \
+            '{ref: $ref, environment: "desktop-build", auto_merge: false, required_contexts: [], production_environment: true, description: $desc}')"
+          deployment_id="$(printf '%s' "$payload" | gh api -X POST repos/betterpdf/pdf-workplace/deployments --input - --jq '.id')" || {
+            echo "Failed to create deployment on betterpdf/pdf-workplace (ensure DEPLOYMENT_TOKEN or SOURCE_READ_TOKEN has Deployments: Read and write permission)." >&2
+            exit 1
+          }
+          if [[ ! "$deployment_id" =~ ^[0-9]+$ ]]; then
+            echo "Unexpected deployment id: $deployment_id" >&2
+            exit 1
+          fi
+          status_payload="$(jq -n \
+            --arg log_url "$RUN_URL" \
+            --arg desc "Building $build_id ($TARGETS)" \
+            '{state: "in_progress", log_url: $log_url, description: $desc}')"
+          printf '%s' "$status_payload" | gh api -X POST "repos/betterpdf/pdf-workplace/deployments/${deployment_id}/statuses" --input - > /dev/null
+          echo "deployment_id=$deployment_id" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: [resolve, deploy_start]
     if: needs.resolve.outputs.changed == 'true'
     runs-on: windows-latest
     timeout-minutes: 240
+    outputs:
+      build_id: ${{ steps.package.outputs.build_id }}
     steps:
       - name: Check out public build definitions
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -210,6 +250,46 @@ jobs:
           }
           & .\source\.venv-desktop\Scripts\python.exe .\source\scripts\upload_first_packages.py @uploadArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  deploy_finish:
+    needs: [resolve, deploy_start, build]
+    if: always() && needs.resolve.outputs.changed == 'true' && needs.deploy_start.outputs.deployment_id != ''
+    runs-on: ubuntu-latest
+    steps:
+      - name: Report final deployment status
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.DEPLOYMENT_TOKEN || secrets.SOURCE_READ_TOKEN }}
+          DEPLOYMENT_ID: ${{ needs.deploy_start.outputs.deployment_id }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          BUILD_ID: ${{ needs.build.outputs.build_id }}
+          TARGETS: ${{ needs.resolve.outputs.targets }}
+          RUN_NUMBER: ${{ github.run_number }}
+          RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          DEPLOYMENT_URL: ${{ secrets.DEPLOYMENT_URL }}
+        run: |
+          set -euo pipefail
+          build_id="${BUILD_ID:-$(printf 'build-%06d' "$RUN_NUMBER")}"
+          if [[ "$BUILD_RESULT" == "success" ]]; then
+            if [[ -n "${DEPLOYMENT_URL:-}" ]]; then
+              status_payload="$(jq -n \
+                --arg log_url "$RUN_URL" \
+                --arg env_url "$DEPLOYMENT_URL" \
+                --arg desc "$build_id ($TARGETS) ready" \
+                '{state: "success", log_url: $log_url, environment_url: $env_url, auto_inactive: true, description: $desc}')"
+            else
+              status_payload="$(jq -n \
+                --arg log_url "$RUN_URL" \
+                --arg desc "$build_id ($TARGETS) ready" \
+                '{state: "success", log_url: $log_url, auto_inactive: true, description: $desc}')"
+            fi
+          else
+            status_payload="$(jq -n \
+              --arg log_url "$RUN_URL" \
+              --arg desc "$build_id ($TARGETS) failed" \
+              '{state: "failure", log_url: $log_url, description: $desc}')"
+          fi
+          printf '%s' "$status_payload" | gh api -X POST "repos/betterpdf/pdf-workplace/deployments/${DEPLOYMENT_ID}/statuses" --input - > /dev/null
 
   remember:
     needs: [resolve, build]
